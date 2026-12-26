@@ -4088,3 +4088,48 @@ fn the_panels_lists_hand_the_keys_back() {
     crate::testing::press(&app, Key::RightArrow);
     assert_eq!(steps.get(), 2, "Right is the window's");
 }
+
+#[test]
+fn cropped_size_in_pixels_shows_when_modified_and_hides_on_reset() {
+    let app = window(1);
+    app.window()
+        .set_size(slint::LogicalSize::new(1500.0, 1200.0));
+    let (state, _worker) = retouch_state(&app);
+    {
+        let mut st = state.borrow_mut();
+        st.develop.source_size = (6000, 4000);
+    }
+    super::show_aspects(&app, &[]);
+    show_geometry(&greycard_edit::geometry::Geometry::default(), &app);
+    app.set_panel_tab("Crop".into());
+    assert!(!app.get_geo_has_crop());
+    assert_eq!(
+        crate::testing::count_id(&app, "CropSection::crop-size-text"),
+        0,
+        "uncropped frame shows no cropped size row"
+    );
+
+    // Pick a 1:1 aspect ratio: crops 6000x4000 to 4000x4000 px.
+    app.set_aspect_name("1:1".into());
+    app.invoke_geometry_changed();
+    assert!(app.get_geo_has_crop());
+    assert_eq!(app.get_frame_width(), 4000);
+    assert_eq!(app.get_frame_height(), 4000);
+    assert_eq!(
+        crate::testing::count_id(&app, "CropSection::crop-size-text"),
+        1,
+        "cropped frame shows the cropped size row"
+    );
+    assert_eq!(crate::testing::count_labeled(&app, "4000 × 4000 px"), 1);
+
+    // Resetting geometry hides the cropped size row again.
+    app.invoke_geometry_reset();
+    assert!(!app.get_geo_has_crop());
+    assert_eq!(app.get_frame_width(), 6000);
+    assert_eq!(app.get_frame_height(), 4000);
+    assert_eq!(
+        crate::testing::count_id(&app, "CropSection::crop-size-text"),
+        0,
+        "resetting crop hides the cropped size row"
+    );
+}

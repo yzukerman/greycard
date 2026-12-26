@@ -7991,6 +7991,10 @@ export component App inherits Window {
                                     crop-overlay-chosen => { root.crop-overlay-chosen(); }
                                     crop-clicked => { root.crop-in-or-out(); }
                                     crop-toggled => { root.crop-toggled(); }
+                                    frame-width: root.frame-width;
+                                    frame-height: root.frame-height;
+                                    cropped: root.geo-has-crop || root.geo-angle != 0 || root.geo-vertical != 0
+                                        || root.geo-horizontal != 0 || root.geo-stretch != 0 || root.geo-shear != 0;
                                     geometry-changed => { root.geometry-changed(); }
                                     guide-dropped => { root.guide-dropped(); }
                                     focus-keys => { keys.focus(); }
