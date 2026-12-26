@@ -58,11 +58,6 @@ export component CropSection inherits Section {
     callback geometry-settled();
     /// The Custom aspect being typed: no develop while it is.
     in-out property <bool> aspect-typing;
-    /// The cropped picture's size in pixels, shown once the crop or
-    /// geometry is modified.
-    in property <int> frame-width;
-    in property <int> frame-height;
-    in property <bool> cropped;
     callback guide-dropped();
     // The keys to the window, so Escape puts a tool down wherever the
     // pointer is.
@@ -344,25 +339,6 @@ export component CropSection inherits Section {
                         root.crop-overlay-chosen();
                     }
                 }
-            }
-        }
-        if root.cropped && root.frame-width > 0 && root.frame-height > 0: HorizontalLayout {
-            spacing: Theme.space-2;
-            Text {
-                accessible-role: none;
-                // Crop section: the cropped picture's size in pixels
-                text: @tr("Size");
-                width: LabelColumn.width;
-                color: Theme.text;
-                font-size: Theme.font-sm;
-                vertical-alignment: center;
-            }
-            crop-size-text := Text {
-                text: @tr("{} × {} px", root.frame-width, root.frame-height);
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                vertical-alignment: center;
-                overflow: elide;
             }
         }
     }

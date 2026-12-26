@@ -4098,15 +4098,17 @@ fn cropped_size_in_pixels_shows_when_modified_and_hides_on_reset() {
     {
         let mut st = state.borrow_mut();
         st.develop.source_size = (6000, 4000);
+        st.develop.zoom = 1.0;
     }
     super::show_aspects(&app, &[]);
     show_geometry(&greycard_edit::geometry::Geometry::default(), &app);
+    app.set_file_name("IMG_0001.CR3".into());
+    app.set_shot_size("6000 × 4000 · 24 MP".into());
     app.set_panel_tab("Crop".into());
     assert!(!app.get_geo_has_crop());
     assert_eq!(
-        crate::testing::count_id(&app, "CropSection::crop-size-text"),
-        0,
-        "uncropped frame shows no cropped size row"
+        crate::testing::count_labeled(&app, "6000 × 4000 · 24 MP"),
+        1
     );
 
     // Pick a 1:1 aspect ratio: crops 6000x4000 to 4000x4000 px.
@@ -4115,21 +4117,68 @@ fn cropped_size_in_pixels_shows_when_modified_and_hides_on_reset() {
     assert!(app.get_geo_has_crop());
     assert_eq!(app.get_frame_width(), 4000);
     assert_eq!(app.get_frame_height(), 4000);
+    assert_eq!(crate::testing::count_labeled(&app, "4000 × 4000 px"), 1);
     assert_eq!(
-        crate::testing::count_id(&app, "CropSection::crop-size-text"),
-        1,
-        "cropped frame shows the cropped size row"
+        crate::testing::count_labeled(&app, "6000 × 4000 · 24 MP"),
+        0
     );
+
+    // Develop Info tab's PhotoCard also shows the cropped size.
+    app.set_panel_tab("Info".into());
+    app.set_info_expanded(true);
     assert_eq!(crate::testing::count_labeled(&app, "4000 × 4000 px"), 1);
 
-    // Resetting geometry hides the cropped size row again.
+    // While dragging a crop border handle, the viewport shows live pixel dimensions.
+    app.set_panel_tab("Crop".into());
+    app.set_crop_mode(true);
+    app.set_crop_left(100.0);
+    app.set_crop_top(100.0);
+    app.set_crop_width(300.0);
+    app.set_crop_height(300.0);
+    assert_eq!(
+        crate::testing::count_id(&app, "Viewport::crop-drag-size"),
+        0,
+        "no drag overlay when not dragging"
+    );
+    let handle = ElementHandle::find_by_element_type_name(&app, "CropHandle")
+        .next()
+        .expect("a crop handle is shown in crop mode");
+    let pos = handle.absolute_position();
+    let size = handle.size();
+    let start = slint::LogicalPosition::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0);
+    let moved = slint::LogicalPosition::new(start.x + 20.0, start.y + 20.0);
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: start,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: moved });
+    assert_eq!(
+        crate::testing::count_id(&app, "Viewport::crop-drag-size"),
+        1,
+        "live cropped size overlay appears while dragging a crop handle"
+    );
+    let live_text = format!("{} × {} px", app.get_frame_width(), app.get_frame_height());
+    assert!(crate::testing::count_labeled(&app, &live_text) >= 1);
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: moved,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    assert_eq!(
+        crate::testing::count_id(&app, "Viewport::crop-drag-size"),
+        0,
+        "live cropped size overlay hides on release"
+    );
+
+    // Resetting geometry restores the original shot size.
     app.invoke_geometry_reset();
     assert!(!app.get_geo_has_crop());
     assert_eq!(app.get_frame_width(), 6000);
     assert_eq!(app.get_frame_height(), 4000);
     assert_eq!(
-        crate::testing::count_id(&app, "CropSection::crop-size-text"),
-        0,
-        "resetting crop hides the cropped size row"
+        crate::testing::count_labeled(&app, "6000 × 4000 · 24 MP"),
+        1
     );
 }
