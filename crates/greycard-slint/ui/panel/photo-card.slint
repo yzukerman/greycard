@@ -22,6 +22,8 @@ export component PhotoCard inherits HorizontalLayout {
     in property <string> shot-taking;
     in property <string> shot-exposure;
     in property <string> shot-size;
+    /// Cropped pixel size when modified (e.g. "4000 × 3000 px"), or empty.
+    in property <string> crop-size;
     /// Full capture timestamp (e.g. "2026-07-25 10:08:05", marked when shifted).
     in property <string> shot-time;
     /// Short capture timestamp for the header line (e.g. "Jul 25, 10:08").
@@ -37,6 +39,10 @@ export component PhotoCard inherits HorizontalLayout {
         return a == "" ? b : b == "" ? a : a + " · " + b;
     }
 
+    pure function shown-size() -> string {
+        return root.crop-size != "" ? root.crop-size : root.shot-size;
+    }
+
     // Sections run edge-to-edge, so the card keeps its own horizontal inset.
     padding-left: Theme.space-1;
     padding-right: Theme.space-1;
@@ -49,7 +55,7 @@ export component PhotoCard inherits HorizontalLayout {
         line: root.shot-exposure != "" ? root.shot-exposure
             : root.one-line ? root.file-name
             : root.shot-camera != "" ? root.shot-camera
-            : root.shot-size;
+            : root.shown-size();
         line-quiet: root.one-line && root.shot-exposure == "";
         expanded <=> root.expanded;
         toggled => { root.toggled(); }
@@ -101,8 +107,8 @@ export component PhotoCard inherits HorizontalLayout {
             wrap: word-wrap;
         }
         // Show dimensions here unless they already occupy the summary line.
-        if root.shot-size != "" && (root.shot-exposure != "" || root.shot-camera != "" || root.one-line): Text {
-            text: root.shot-size;
+        if root.shown-size() != "" && (root.shot-exposure != "" || root.shot-camera != "" || root.one-line): Text {
+            text: root.shown-size();
             color: Theme.text-secondary;
             font-size: Theme.font-xs;
             overflow: elide;

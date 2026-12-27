@@ -1,0 +1,348 @@
+# Build and package greycard for Apple Silicon macOS and x86_64 Windows
+# using the same runners, toolchains, ONNX Runtime / Dawn bundling,
+# binary checks, and packaging scripts as release.yml.
+#
+# Signing and notarization run automatically when the repository's
+# secrets are present (MACOS_CERT_P12 / NOTARY_* on macOS,
+# SIGNPATH_API_TOKEN on Windows) and are skipped with a warning when
+# absent so builds succeed on a fork.
+
+name: Mac and Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.package }} package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            package: aarch64-macos
+            ext: tar.gz
+            host: aarch64-apple-darwin
+          - os: windows-2025
+            package: x86_64-windows
+            ext: zip
+            host: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # As in release.yml: lcms2 from lcms2-sys's own source.
+      - name: Static lcms2
+        run: echo "LCMS2_STATIC=1" >> "$GITHUB_ENV"
+
+      - name: MSVC toolsets on this runner
+        if: runner.os == 'Windows'
+        run: |
+          ls -d "/c/Program Files"*"/Microsoft Visual Studio"/*/*/VC/Tools/MSVC/*/ \
+            2>/dev/null || echo "no VC/Tools/MSVC directory found"
+          ls -d "/c/Program Files"*"/Microsoft Visual Studio"/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT \
+            2>/dev/null || echo "no x64 VC redistributable directory found"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: llvm-tools
+
+      - name: The toolchain's host is the leg's
+        env:
+          WANTED: ${{ matrix.host }}
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          echo "rustc host: $host"
+          if [ "$host" != "$WANTED" ]; then
+            echo "this leg wants a $WANTED toolchain, and rustc's host is $host" >&2
+            exit 1
+          fi
+
+      - name: No JPEG XS decoder in the dependency tree
+        run: |
+          tree=$(cargo tree --locked -p greycard-ui -p greycard-cli -e features -i rawler)
+          if grep -q jpegxs <<<"$tree"; then
+            echo "rawler's jpegxs feature is on in the build" >&2
+            exit 1
+          fi
+
+      - name: ONNX Runtime library
+        run: scripts/ort-dylib.sh release
+
+      - name: Build
+        run: cargo build --locked --release -p greycard-ui -p greycard-cli
+
+      - name: Nothing of ONNX Runtime or Dawn loaded at exec
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          sysroot=$(rustc --print sysroot)
+          if [ "$RUNNER_OS" = Windows ]; then
+            sysroot=$(cygpath -u "$sysroot")
+          fi
+          readobj="$sysroot/lib/rustlib/$host/bin/llvm-readobj"
+          for bin in target/release/greycard target/release/greycard-ui; do
+            if [ "$RUNNER_OS" = macOS ]; then
+              needed=$(otool -L "$bin")
+            else
+              needed=$("$readobj.exe" --coff-imports "$bin.exe")
+              if ! grep -qi 'kernel32' <<<"$needed"; then
+                echo "llvm-readobj listed no imports for $bin.exe:" >&2
+                echo "$needed" >&2
+                exit 1
+              fi
+            fi
+            if grep -Eqi 'onnxruntime|webgpu_dawn' <<<"$needed"; then
+              echo "$bin links ONNX Runtime or Dawn at exec:" >&2
+              echo "$needed" >&2
+              exit 1
+            fi
+          done
+
+      - name: No JPEG XS decoder in the binaries
+        run: |
+          for bin in target/release/greycard target/release/greycard-ui; do
+            if [ -f "$bin.exe" ]; then bin="$bin.exe"; fi
+            test -f "$bin"
+            if grep -qa 'JPEG XS' "$bin"; then
+              echo "$bin carries the JPEG XS decoder" >&2
+              exit 1
+            fi
+          done
+
+      - name: cargo-about from the cache
+        id: cargo-about
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-about
+            ~/.cargo/bin/cargo-about.exe
+          key: cargo-about-0.9.3-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-about
+        if: steps.cargo-about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --locked --version 0.9.3 --features cli
+
+      - name: Signing keychain
+        id: macos_signing
+        if: runner.os == 'macOS'
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          if [ -z "$CERT_P12" ] || [ -z "$NOTARY_KEY" ]; then
+            echo "::warning::MACOS_CERT_P12 or NOTARY_KEY secret is unset; macOS app and DMG will be unsigned"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          pass=$(openssl rand -hex 24)
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          printf '%s' "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" \
+            -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$pass" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" \
+            $(security list-keychains -d user | tr -d '"')
+          printf '%s' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials greycard \
+            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER_ID" --keychain "$keychain"
+          rm "$RUNNER_TEMP/notary.p8"
+          identity=$(security find-identity -v -p codesigning "$keychain" |
+            sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)
+          if [ -z "$identity" ]; then
+            echo "no Developer ID Application identity in the .p12" >&2
+            exit 1
+          fi
+          {
+            echo "MACOS_SIGN_IDENTITY=$identity"
+            echo "MACOS_NOTARY_PROFILE=greycard"
+            echo "MACOS_NOTARY_KEYCHAIN=$keychain"
+          } >> "$GITHUB_ENV"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Windows signing
+        id: signing
+        if: runner.os == 'Windows'
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          WINDOWS_SIGNING: ${{ vars.WINDOWS_SIGNING }}
+        run: |
+          if [ "$WINDOWS_SIGNING" = off ]; then
+            echo "::warning::WINDOWS_SIGNING is off; the Windows binaries and installer are unsigned"
+            exit 0
+          fi
+          if [ -z "$SIGNPATH_API_TOKEN" ]; then
+            echo "::warning::no SIGNPATH_API_TOKEN secret; the Windows binaries and installer are unsigned"
+            exit 0
+          fi
+          version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)
+          if [ -z "$version" ]; then
+            echo "no version in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "policy=test-signing" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Package
+        run: scripts/package.sh
+
+      - name: Inno Setup
+        if: runner.os == 'Windows'
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass \
+            -File scripts/inno-setup.ps1 -Destination "$RUNNER_TEMP\\innosetup"
+
+      - name: What SignPath signs first
+        if: steps.signing.outputs.policy
+        run: scripts/signpath.sh request "${{ steps.signing.outputs.version }}"
+
+      - name: SignPath, the executables and the uninstaller
+        if: steps.signing.outputs.policy
+        uses: ./.github/actions/signpath
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          signing-policy: ${{ steps.signing.outputs.policy }}
+          artifact-configuration: windows-binaries
+          version: ${{ steps.signing.outputs.version }}
+          name: signpath-${{ matrix.package }}-binaries
+          path: target/signpath/request
+          output: target/signpath/signed
+
+      - name: The package, signed
+        if: steps.signing.outputs.policy
+        run: scripts/signpath.sh package "${{ steps.signing.outputs.version }}"
+
+      - name: What is in the package
+        env:
+          PACKAGE: ${{ matrix.package }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          archive=$(ls target/dist/greycard-*-"${PACKAGE}.${EXT}")
+          case "$archive" in
+          *.zip)
+            powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path '$archive')).Entries | Select-Object Length, FullName | Format-Table -AutoSize"
+            ;;
+          *) tar tzf "$archive" ;;
+          esac
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: package-${{ matrix.package }}
+          path: target/dist/greycard-*-${{ matrix.package }}.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: What is in the disk image
+        if: runner.os == 'macOS'
+        env:
+          SIGNED: ${{ steps.macos_signing.outputs.signed }}
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          dmg=$(ls target/dist/greycard-*-"${PACKAGE}.dmg")
+          hdiutil verify "$dmg"
+          mnt=$(mktemp -d)
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+          ls -la "$mnt"
+          test -f "$mnt/.DS_Store"
+          test -f "$mnt/.background/background.tiff"
+          test -f "$mnt/greycard.app/Contents/Resources/THIRD-PARTY-NOTICES"
+          if [ "$SIGNED" = true ]; then
+            spctl --assess --type execute --verbose=2 "$mnt/greycard.app"
+          fi
+          "$mnt/greycard.app/Contents/MacOS/greycard" --version
+          hdiutil detach -quiet "$mnt"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: package-${{ matrix.package }}-dmg
+          path: target/dist/greycard-*-${{ matrix.package }}.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Installer
+        if: runner.os == 'Windows'
+        env:
+          SIGNING: ${{ steps.signing.outputs.policy }}
+        run: |
+          version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)
+          signed=()
+          if [ -n "$SIGNING" ]; then
+            signed=(-SignedUninstallerDir target/signpath/uninstaller)
+          fi
+          powershell -NoProfile -ExecutionPolicy Bypass \
+            -File scripts/windows-setup.ps1 -Version "$version" "${signed[@]}"
+
+      - name: SignPath, the installer
+        if: steps.signing.outputs.policy
+        uses: ./.github/actions/signpath
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          signing-policy: ${{ steps.signing.outputs.policy }}
+          artifact-configuration: windows-setup
+          version: ${{ steps.signing.outputs.version }}
+          name: signpath-${{ matrix.package }}-setup
+          path: target/dist/greycard-${{ steps.signing.outputs.version }}-${{ matrix.package }}-setup.exe
+          output: target/signpath/setup
+
+      - name: The installer, signed
+        if: steps.signing.outputs.policy
+        env:
+          SETUP: greycard-${{ steps.signing.outputs.version }}-${{ matrix.package }}-setup.exe
+        run: cp "target/signpath/setup/$SETUP" "target/dist/$SETUP"
+
+      - name: The installer, installed and uninstalled
+        if: runner.os == 'Windows'
+        env:
+          SIGNING: ${{ steps.signing.outputs.policy }}
+        run: |
+          version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)
+          setup="target/dist/greycard-$version-${{ matrix.package }}-setup.exe"
+          signed=()
+          if [ -n "$SIGNING" ]; then
+            signed=(-Signature "$SIGNING")
+          fi
+          powershell -NoProfile -ExecutionPolicy Bypass \
+            -File scripts/windows-setup-check.ps1 -Setup "$setup" -Version "$version" "${signed[@]}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: package-${{ matrix.package }}
+          path: target/dist/greycard-*-${{ matrix.package }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: package-${{ matrix.package }}-setup
+          path: target/dist/greycard-*-${{ matrix.package }}-setup.exe
+          if-no-files-found: error
+          retention-days: 7
