@@ -4160,7 +4160,12 @@ fn cropped_size_in_pixels_shows_when_modified_and_hides_on_reset() {
         "live cropped size overlay appears while dragging a crop handle"
     );
     let live_text = format!("{} × {} px", app.get_frame_width(), app.get_frame_height());
-    assert!(crate::testing::count_labeled(&app, &live_text) >= 1);
+    let drag_label = ElementHandle::find_by_element_id(&app, "Viewport::crop-drag-size")
+        .next()
+        .expect("live cropped size overlay element")
+        .accessible_label()
+        .expect("live cropped size overlay text");
+    assert_eq!(drag_label.as_str(), live_text);
     app.window()
         .dispatch_event(slint::platform::WindowEvent::PointerReleased {
             position: moved,
